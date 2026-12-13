@@ -24,34 +24,90 @@ const MEDIA_TYPES = [
   "sticker"
 ];
 
-// Meta webhook verification
+// Timestamped logging for Render
+function log(title, data = null) {
+  console.log(`\n[${new Date().toISOString()}] ${title}`);
+
+  if (data !== null) {
+    console.log(
+      typeof data === "string"
+        ? data
+        : JSON.stringify(data, null, 2)
+    );
+  }
+}
+
+// Health check
+app.get("/", (req, res) => {
+  log("[SERVER] Health check requested");
+  res.status(200).send("WhatsApp webhook is running successfully.");
+});
+
+// 1. META WEBHOOK VERIFICATION
 app.get("/webhook", (req, res) => {
+  log("[META] GET verification request received", {
+    mode: req.query["hub.mode"],
+    challengeReceived: Boolean(req.query["hub.challenge"])
+  });
+
   const mode = req.query["hub.mode"];
   const token = req.query["hub.verify_token"];
   const challenge = req.query["hub.challenge"];
 
-  if (mode === "subscribe" && token === VERIFY_TOKEN) {
-    console.log("Webhook verified successfully!");
+  if (
+    mode === "subscribe" &&
+    VERIFY_TOKEN &&
+    token === VERIFY_TOKEN &&
+    challenge
+  ) {
+    log("[META] WEBHOOK VERIFICATION SUCCESSFUL");
+
     return res.status(200).send(challenge);
   }
+
+  log("[META] WEBHOOK VERIFICATION FAILED");
 
   return res.sendStatus(403);
 });
 
-// Download actual WhatsApp media
-async function downloadMedia(media, messageId) {
-  if (!media?.id) return null;
+// 2. VERIFY META REQUEST SIGNATURE
+function verifySignature(rawBody, signature) {
+  if (!META_APP_SECRET || !signature) {
+    return false;
+  }
 
-  if (
-    !WHATSAPP_ACCESS_TOKEN ||
-    !GRAPH_API_VERSION
-  ) {
-    console.log("Media download credentials are missing.");
+  const expected =
+    "sha256=" +
+    crypto
+      .createHmac("sha256", META_APP_SECRET)
+      .update(rawBody)
+      .digest("hex");
+
+  const receivedBuffer = Buffer.from(signature);
+  const expectedBuffer = Buffer.from(expected);
+
+  return (
+    receivedBuffer.length === expectedBuffer.length &&
+    crypto.timingSafeEqual(receivedBuffer, expectedBuffer)
+  );
+}
+
+// 3. DOWNLOAD WHATSAPP MEDIA
+async function downloadMedia(media, messageId) {
+  if (!media?.id) {
+    return null;
+  }
+
+  if (!WHATSAPP_ACCESS_TOKEN || !GRAPH_API_VERSION) {
+    log("[MEDIA] Download credentials missing");
     return null;
   }
 
   try {
-    // First request: retrieve media URL
+    log("[MEDIA] Requesting media metadata", {
+      mediaId: media.id
+    });
+
     const metadataResponse = await fetch(
       `https://graph.facebook.com/${GRAPH_API_VERSION}/${media.id}`,
       {
@@ -63,13 +119,16 @@ async function downloadMedia(media, messageId) {
 
     if (!metadataResponse.ok) {
       throw new Error(
-        `Media metadata error: ${metadataResponse.status} ${await metadataResponse.text()}`
+        `Metadata request failed: ${metadataResponse.status}`
       );
     }
 
     const metadata = await metadataResponse.json();
 
-    // Second request: download actual media
+    if (!metadata.url) {
+      throw new Error("Media download URL not received");
+    }
+
     const fileResponse = await fetch(metadata.url, {
       headers: {
         Authorization: `Bearer ${WHATSAPP_ACCESS_TOKEN}`
@@ -77,32 +136,41 @@ async function downloadMedia(media, messageId) {
     });
 
     if (!fileResponse.ok) {
-      throw new Error(`Media download failed: ${fileResponse.status}`);
+      throw new Error(
+        `Media download failed: ${fileResponse.status}`
+      );
     }
 
-    const buffer = Buffer.from(await fileResponse.arrayBuffer());
+    const buffer = Buffer.from(
+      await fileResponse.arrayBuffer()
+    );
 
     await fs.mkdir(MEDIA_DIR, { recursive: true });
 
-    const extension = {
+    const extensions = {
       "image/jpeg": ".jpg",
       "image/png": ".png",
+      "image/webp": ".webp",
       "video/mp4": ".mp4",
       "audio/ogg": ".ogg",
       "audio/mpeg": ".mp3",
+      "audio/mp4": ".m4a",
       "application/pdf": ".pdf"
-    }[metadata.mime_type] || "";
+    };
 
-    const filename =
-      `${messageId.replace(/[^a-zA-Z0-9_-]/g, "_")}${extension}`;
+    const extension =
+      extensions[metadata.mime_type] || "";
+
+    const safeMessageId = String(messageId)
+      .replace(/[^a-zA-Z0-9_-]/g, "_");
+
+    const filename = `${safeMessageId}${extension}`;
 
     const filepath = path.join(MEDIA_DIR, filename);
 
     await fs.writeFile(filepath, buffer);
 
-    console.log("Media downloaded:", filepath);
-
-    return {
+    const result = {
       mediaId: media.id,
       mimeType: metadata.mime_type,
       fileSize: buffer.length,
@@ -110,8 +178,13 @@ async function downloadMedia(media, messageId) {
       filepath
     };
 
+    log("[MEDIA] DOWNLOAD SUCCESSFUL", result);
+
+    return result;
+
   } catch (error) {
-    console.error("Media download error:", error.message);
+    log("[MEDIA] DOWNLOAD FAILED", error.message);
+
     return {
       mediaId: media.id,
       error: error.message
@@ -119,13 +192,21 @@ async function downloadMedia(media, messageId) {
   }
 }
 
-// Process incoming messages
+// 4. PROCESS INCOMING WHATSAPP MESSAGE
 async function processMessage(message, contacts, metadata) {
   const type = message.type;
 
   const contact = (contacts || []).find(
     item => item.wa_id === message.from
   );
+
+  log("[MESSAGE] INCOMING MESSAGE RECEIVED", {
+    sender: message.from,
+    senderName: contact?.profile?.name || null,
+    messageId: message.id,
+    messageType: type,
+    timestamp: message.timestamp
+  });
 
   const media = MEDIA_TYPES.includes(type)
     ? await downloadMedia(message[type], message.id)
@@ -138,46 +219,29 @@ async function processMessage(message, contacts, metadata) {
     messageId: message.id,
     timestamp: message.timestamp,
     messageType: type,
-
-    // All type-specific message data
     content: message[type] || null,
-
-    // Media information and downloaded file
     media,
-
-    // Reply / forwarded message information
     context: message.context || null,
-
-    // Ad referral information, if present
     referral: message.referral || null,
-
-    // Original complete message
     raw: message,
-
-    businessPhoneNumber: metadata?.display_phone_number || null,
+    businessPhoneNumber:
+      metadata?.display_phone_number || null,
     phoneNumberId: metadata?.phone_number_id || null
   };
 
-  console.log(
-    "\n========== INCOMING WHATSAPP MESSAGE =========="
-  );
-
-  console.log(JSON.stringify(extractedData, null, 2));
-
-  console.log("================================================\n");
-
-  // Add database storage here when ready.
+  log("[MESSAGE] COMPLETE MESSAGE DETAILS", extractedData);
 }
 
-// Process webhook events
+// 5. PROCESS WEBHOOK EVENTS
 async function processWebhook(body) {
   for (const entry of body.entry || []) {
     for (const change of entry.changes || []) {
       const value = change.value || {};
 
+      log("[WEBHOOK] EVENT FIELD", change.field);
+
       if (change.field !== "messages") {
-        console.log("Other Meta event:", change.field);
-        console.log(JSON.stringify(value, null, 2));
+        log("[WEBHOOK] OTHER META EVENT", value);
         continue;
       }
 
@@ -190,11 +254,9 @@ async function processWebhook(body) {
         );
       }
 
-      // Delivery and read status updates
+      // Outgoing message statuses
       for (const status of value.statuses || []) {
-        console.log("\n========== MESSAGE STATUS ==========");
-
-        console.log(JSON.stringify({
+        log("[MESSAGE STATUS] OUTGOING MESSAGE UPDATE", {
           messageId: status.id,
           recipient: status.recipient_id,
           status: status.status,
@@ -202,76 +264,78 @@ async function processWebhook(body) {
           conversation: status.conversation || null,
           pricing: status.pricing || null,
           errors: status.errors || []
-        }, null, 2));
-
-        console.log("====================================\n");
+        });
       }
 
-      // Other event details
       if (value.errors) {
-        console.log("Webhook errors:", JSON.stringify(value.errors, null, 2));
+        log("[WEBHOOK] META ERRORS", value.errors);
       }
     }
   }
 }
 
-// Receive and validate raw webhook body
+// 6. RECEIVE AND VERIFY WEBHOOK REQUEST
 app.post(
   "/webhook",
   express.raw({ type: "application/json" }),
   (req, res) => {
+    log("[WEBHOOK] POST REQUEST RECEIVED", {
+      contentType: req.get("content-type"),
+      contentLength: req.get("content-length"),
+      signaturePresent: Boolean(
+        req.get("X-Hub-Signature-256")
+      )
+    });
+
+    if (!Buffer.isBuffer(req.body)) {
+      log("[WEBHOOK] INVALID REQUEST BODY");
+      return res.sendStatus(400);
+    }
+
     const signature = req.get("X-Hub-Signature-256");
 
-    if (
-      !META_APP_SECRET ||
-      !signature ||
-      !signature.startsWith("sha256=")
-    ) {
+    // Validate signature
+    if (!verifySignature(req.body, signature)) {
+      log("[WEBHOOK] SIGNATURE VERIFICATION FAILED");
       return res.sendStatus(401);
     }
 
-    const expected =
-      "sha256=" +
-      crypto
-        .createHmac("sha256", META_APP_SECRET)
-        .update(req.body)
-        .digest("hex");
-
-    const receivedBuffer = Buffer.from(signature);
-    const expectedBuffer = Buffer.from(expected);
-
-    if (
-      receivedBuffer.length !== expectedBuffer.length ||
-      !crypto.timingSafeEqual(receivedBuffer, expectedBuffer)
-    ) {
-      return res.sendStatus(401);
-    }
+    log("[WEBHOOK] SIGNATURE VERIFIED SUCCESSFULLY");
 
     let body;
 
     try {
       body = JSON.parse(req.body.toString("utf8"));
-    } catch {
+    } catch (error) {
+      log("[WEBHOOK] INVALID JSON", error.message);
       return res.sendStatus(400);
     }
 
     if (body.object !== "whatsapp_business_account") {
+      log("[WEBHOOK] UNKNOWN WEBHOOK OBJECT", body.object);
       return res.sendStatus(404);
     }
 
-    // Respond immediately to Meta, process asynchronously.
+    // Log complete request received from Meta
+    log("[WEBHOOK] COMPLETE META REQUEST PAYLOAD", body);
+
+    // Send acknowledgement to Meta
     res.sendStatus(200);
 
+    log("[WEBHOOK] HTTP 200 RESPONSE SENT TO META");
+
+    // Process messages and download media asynchronously
     processWebhook(body).catch(error => {
-      console.error("Webhook processing error:", error);
+      log("[WEBHOOK] PROCESSING ERROR", error.stack || error.message);
     });
   }
 );
 
-app.get("/", (req, res) => {
-  res.send("WhatsApp webhook is running successfully.");
-});
-
+// Start server
 app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
+  log("[SERVER] WHATSAPP WEBHOOK SERVER STARTED", {
+    port: PORT,
+    nodeVersion: process.version,
+    environment: process.env.NODE_ENV || "production"
+  });
 });
